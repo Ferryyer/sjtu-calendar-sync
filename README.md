@@ -1,10 +1,21 @@
 # SJTU Calendar Sync
 
-An unofficial, local-first tool and Codex skill for previewing SJTU calendar events and
-synchronizing them one way to an iCloud or other CalDAV calendar.
+[![skills.sh](https://skills.sh/b/Ferryyer/sjtu-calendar-sync?style=flat-square)](https://skills.sh/Ferryyer/sjtu-calendar-sync)
+
+An unofficial, local-first Python CLI and Agent Skill for previewing Shanghai Jiao Tong University (SJTU / JAccount) calendar events and synchronizing them one way to an iCloud or other CalDAV calendar.
+
+> **中文简介**：面向上海交通大学（SJTU / JAccount）日程与课表的本地优先单向同步工具与 Agent Skill，支持先预览差异（dry-run）再安全同步至 iCloud / Apple 日历或任意 CalDAV 日历，内置私有事件标记隔离与删除确认令牌保护。
 
 The default command is read-only. It does not write calendar events until `--apply` is
 provided, and it cannot delete stale events without a fresh plan-specific confirmation.
+
+## Install as an Agent Skill
+
+Install into Claude Code, Codex, Cursor, Antigravity, Gemini CLI, or OpenCode:
+
+```bash
+npx skills add Ferryyer/sjtu-calendar-sync
+```
 
 ## Security notice
 

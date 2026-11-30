@@ -1,7 +1,11 @@
 ---
 name: sjtu-calendar-sync
 description: >-
-  Preview and sync Shanghai Jiao Tong University (SJTU, 上海交大课表/日程) events one way to Apple/iCloud or CalDAV calendars (iCloud 日历同步). Use whenever the user wants to preview, sync, clean up, or troubleshoot SJTU schedule events, including JAccount 扫码登录, preview-first sync with --apply, stale-event cleanup with --delete-stale, and session-cache tasks with --cache-session or --logout. Do not use for Google Calendar OAuth-only APIs, two-way editing of SJTU source schedules, or modifying events lacking X-SJTU-CALENDAR-SYNC-ID.
+  Preview and synchronize authenticated Shanghai Jiao Tong University (SJTU / JAccount) calendar events one-way to Apple Calendar / iCloud or any CalDAV calendar with dry-run-first safety and token-gated stale deletion.
+  Use when the user wants to preview, sync, clean up, or troubleshoot SJTU course schedules or campus events, including JAccount QR login, preview-first sync with --apply, stale-event cleanup with --delete-stale, and session-cache tasks with --cache-session or --logout.
+  触发词：上海交大日程同步、SJTU 课表导入 iCloud 苹果日历、JAccount 扫码登录、日历 CalDAV 单向同步、交大日历预览与清理。
+  Do NOT use for Google Calendar OAuth-only APIs, two-way editing of SJTU source schedules, modifying events lacking X-SJTU-CALENDAR-SYNC-ID, or destructive writes without explicit user confirmation.
+compatibility: Requires Python 3.11+, interactive terminal QR scan for JAccount login, and CalDAV credentials
 ---
 
 # SJTU Calendar Sync
