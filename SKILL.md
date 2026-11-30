@@ -1,6 +1,11 @@
 ---
 name: sjtu-calendar-sync
-description: Safely preview and sync authenticated SJTU calendar events to an iCloud or other CalDAV calendar. Use for SJTU calendar previews, one-way CalDAV synchronization, session-cache cleanup, or diagnosing this sync tool; do not use for unrelated calendar providers.
+description: >-
+  Preview and synchronize authenticated Shanghai Jiao Tong University (SJTU / JAccount) calendar events one-way to iCloud or any CalDAV calendar with dry-run-first safety and token-gated stale deletion.
+  Use when the user wants to sync SJTU course schedules or campus events to Apple Calendar, iCloud, or CalDAV, preview calendar diffs, clean up JAccount session cache, or troubleshoot SJTU calendar sync.
+  触发词：上海交大日程同步、SJTU 课表导入 iCloud 苹果日历、JAccount 日历 CalDAV 单向同步、交大日历预览与清理。
+  Do NOT use for unrelated calendar providers or destructive writes without explicit user confirmation.
+compatibility: Requires Python 3.11+, interactive terminal QR scan for JAccount login, and CalDAV credentials
 ---
 
 # SJTU Calendar Sync
