@@ -126,32 +126,82 @@ def parse_source_event(raw_event: Mapping[str, Any]) -> SourceEvent:
     )
 
 
+def _page_count(value: Any) -> int | None:
+    """Accept non-negative integer counts, never booleans or truncated fractions."""
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _no_more_pages(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"false", "0"}
+    return value is False or (type(value) is int and value == 0)
+
+
 def source_response_is_complete(
-    data: Mapping[str, Any], event_count: int, requested_page_size: int
+    data: Mapping[str, Any],
+    event_count: int,
+    requested_page_size: int,
+    *,
+    envelope: Mapping[str, Any] | None = None,
 ) -> bool:
-    for key in ("total", "totalCount", "recordsTotal"):
-        if data.get(key) not in (None, ""):
-            try:
-                return event_count >= int(data[key])
-            except (TypeError, ValueError):
-                return False
+    """Check every reported pagination signal before trusting a single response."""
+    if event_count < 1 or requested_page_size < 1:
+        return False
+    sources = [data] if envelope is None else [data, envelope]
+    for source in tuple(sources):
+        for block in ("pagination", "pageInfo"):
+            if block in source:
+                child = source[block]
+                if not isinstance(child, Mapping):
+                    return False
+                sources.append(child)
 
-    for key in ("hasNext", "hasMore"):
-        if key in data:
-            value = data[key]
-            if isinstance(value, str):
-                value = value.lower() == "true"
-            return not bool(value)
-
-    reported_page_size = requested_page_size
-    for key in ("pageSize", "size", "limit"):
-        if data.get(key) not in (None, ""):
-            try:
-                reported_page_size = min(reported_page_size, int(data[key]))
-            except (TypeError, ValueError):
+    end_reported = False
+    page_size = requested_page_size
+    for source in sources:
+        for key in ("total", "totalCount", "recordsTotal"):
+            if key in source:
+                if _page_count(source[key]) != event_count:
+                    return False
+                end_reported = True
+        for key in ("hasNext", "hasMore", "hasNextPage"):
+            if key in source:
+                if not _no_more_pages(source[key]):
+                    return False
+                end_reported = True
+        for key in ("hasPrevious", "hasPreviousPage", "hasPrev"):
+            if key in source and not _no_more_pages(source[key]):
                 return False
-            break
-    return event_count < reported_page_size
+        for key in ("totalPages", "pageCount"):
+            if key in source:
+                if _page_count(source[key]) != 1:
+                    return False
+                end_reported = True
+        for key in ("pageIndex", "offset"):
+            if key in source and _page_count(source[key]) != 0:
+                return False
+        for key in ("currentPage", "pageNum", "pageNumber", "pageNo", "page"):
+            if key in source and _page_count(source[key]) not in (0, 1):
+                return False
+        for key in ("next", "nextPage", "nextCursor", "nextPageToken"):
+            if key in source and source[key] not in (None, ""):
+                return False
+        for key in ("pageSize", "size", "limit"):
+            if key in source:
+                limit = _page_count(source[key])
+                if not limit:
+                    return False
+                page_size = min(page_size, limit)
+
+    # A short page is useful only in the absence of contradictory evidence.
+    return event_count < page_size or (end_reported and event_count == page_size)
 
 
 def build_http_session() -> Any:
@@ -357,7 +407,10 @@ def fetch_source_events(
             raise SyncError(f"SJTU returned conflicting rows for source ID {event.source_id!r}")
         events_by_id[event.source_id] = event
 
-    complete = source_response_is_complete(data, len(raw_events), page_size)
+    # Identical repeats are safe to preview, but may have displaced another event.
+    complete = len(events_by_id) == len(raw_events) and source_response_is_complete(
+        data, len(raw_events), page_size, envelope=payload
+    )
     return list(events_by_id.values()), complete, window_start, window_end
 
 
@@ -464,14 +517,15 @@ def update_event(resource: Any, source: SourceEvent) -> None:
 
 def calendar_display_name(calendar: Any) -> str:
     getter = getattr(calendar, "get_display_name", None)
-    if callable(getter):
-        return str(getter())
-    return str(getattr(calendar, "name", ""))
+    value = getter() if callable(getter) else getattr(calendar, "name", None)
+    return "" if value is None else str(value)
 
 
 def connect_target_calendar(url: str, username: str, password: str, name: str) -> tuple[Any, Any]:
     import caldav
 
+    if not name.strip():
+        raise SyncError("A nonempty CalDAV calendar name is required.")
     client = caldav.DAVClient(
         url=url,
         username=username,
@@ -483,15 +537,20 @@ def connect_target_calendar(url: str, username: str, password: str, name: str) -
         principal = principal_getter() if callable(principal_getter) else client.principal()
         calendars_getter = getattr(principal, "get_calendars", None)
         calendars = calendars_getter() if callable(calendars_getter) else principal.calendars()
-        for calendar in calendars:
-            if calendar_display_name(calendar) == name:
-                return client, calendar
+        matches = [calendar for calendar in calendars if calendar_display_name(calendar) == name]
+        if not matches:
+            raise SyncError(
+                "CalDAV calendar was not found. Check the exact display name in your calendar app."
+            )
+        if len(matches) != 1:
+            raise SyncError(
+                "Multiple CalDAV calendars share that display name. "
+                "Select a uniquely named calendar and preview again."
+            )
+        return client, matches[0]
     except Exception:
         client.close()
         raise
-    client.close()
-    available = ", ".join(sorted(filter(None, (calendar_display_name(c) for c in calendars))))
-    raise SyncError(f"CalDAV calendar {name!r} was not found. Available: {available or '(none)'}")
 
 
 def event_label(source: SourceEvent) -> str:
@@ -550,6 +609,8 @@ def print_plan(plan: SyncPlan, source_complete: bool, confirmation: str | None =
     print(f"  Unchanged: {len(plan.unchanged)}")
     print(f"  Stale/duplicate managed events: {len(plan.deletes)}")
     print(f"  Source completeness verified: {'yes' if source_complete else 'no'}")
+    if not source_complete:
+        print("  Deletion disabled. Review the source range and page size, then preview again.")
 
     for event in plan.creates:
         print(f"    + {event_label(event)}")
