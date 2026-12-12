@@ -271,3 +271,142 @@ def test_source_and_target_windows_use_the_same_hour():
     params = session.get.call_args.kwargs["params"]
     assert start == datetime.fromisoformat(params["startDate"]).replace(tzinfo=sync.SHANGHAI_TZ)
     assert end == datetime.fromisoformat(params["endDate"]).replace(tzinfo=sync.SHANGHAI_TZ)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"total": 3, "hasMore": True},
+        {"total": 3, "totalCount": 4},
+        {"total": 3, "recordsTotal": 2},
+        {"total": 2},
+        {"total": 3.1},
+        {"total": True},
+        {"totalCount": -1},
+        {"total": 3, "hasNext": "1"},
+        {"hasNext": False, "hasMore": True},
+        {"hasMore": None},
+        {"hasNext": "unknown"},
+        {"hasNext": 0.0},
+        {"pageSize": 200, "limit": 3},
+        {"size": "3.5"},
+        {"pageSize": 0},
+        {"pageSize": 2, "hasMore": False},
+        {"pagination": {"totalPages": 2}},
+        {"pageInfo": {"hasPreviousPage": True, "hasNextPage": False}},
+        {"pageInfo": None},
+        {"offset": 10},
+        {"pageNum": 2},
+        {"pageIndex": 1},
+        {"nextPageToken": "more"},
+        {"nextCursor": "more", "hasNext": False},
+    ],
+)
+def test_incomplete_or_contradictory_pagination_is_not_trusted(data):
+    assert sync.source_response_is_complete(data, 3, 200) is False
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"total": " 3 ", "recordsTotal": 3, "totalCount": "3"},
+        {"hasMore": " False ", "hasNext": 0},
+        {"size": 3, "total": 3, "hasMore": "0"},
+        {"pagination": {"totalPages": "1", "offset": 0}},
+        {"pageInfo": {"hasNextPage": False, "hasPreviousPage": False}},
+    ],
+)
+def test_complete_full_page_requires_consistent_end_signals(data):
+    assert sync.source_response_is_complete(data, 3, 3) is True
+
+
+def test_size_or_missing_evidence_cannot_prove_an_empty_or_oversized_page():
+    assert sync.source_response_is_complete({"total": 0}, 0, 200) is False
+    assert sync.source_response_is_complete({"total": 4}, 4, 3) is False
+    assert sync.source_response_is_complete({"size": 3}, 3, 200) is False
+
+
+@pytest.mark.parametrize("scenario", ["conflict", "envelope", "duplicate"])
+def test_uncertain_feed_previews_without_confirmation_or_writes(scenario, monkeypatch, capsys):
+    row = {"id": "demo", "startTime": "2026-09-22 08:00", "endTime": "2026-09-22 10:00"}
+    data = {"events": [row], "total": 1}
+    payload = {"data": data}
+    if scenario == "conflict":
+        data["hasNext"] = True
+    elif scenario == "envelope":
+        payload["pagination"] = {"hasMore": True}
+    else:
+        data.update(events=[row, dict(row)], total=2)
+    session = Mock()
+    session.get.return_value.json.return_value = payload
+    stale = FakeResource(component_for(event(source_id="stale")))
+    target = Mock()
+    target.search.return_value = [stale]
+    client = Mock()
+    monkeypatch.setattr(sync, "build_http_session", lambda: session)
+    monkeypatch.setattr(sync, "authenticate_sjtu", Mock())
+    monkeypatch.setattr(sync, "get_caldav_credentials", lambda args: ("", ""))
+    monkeypatch.setattr(sync, "connect_target_calendar", lambda *args: (client, target))
+    confirmation = Mock()
+    write = Mock()
+    monkeypatch.setattr(sync, "deletion_confirmation", confirmation)
+    monkeypatch.setattr(sync, "apply_plan", write)
+    assert sync.run(sync.parse_args([])) == 0
+    output = capsys.readouterr().out
+    assert "Create:    1" in output
+    assert "Stale/duplicate managed events: 1" in output
+    assert "Source completeness verified: no" in output
+    assert "Deletion disabled" in output
+    assert "confirmation token" not in output
+    confirmation.assert_not_called()
+    write.assert_not_called()
+    target.add_event.assert_not_called()
+    client.close.assert_called_once_with()
+    session.close.assert_called_once_with()
+
+
+def fake_caldav(monkeypatch, calendars):
+    client = Mock()
+    client.get_principal.return_value.get_calendars.return_value = iter(calendars)
+    monkeypatch.setitem(sys.modules, "caldav", SimpleNamespace(DAVClient=lambda **kw: client))
+    return client
+
+
+@pytest.mark.parametrize("names", [("Demo", "Demo"), ("Demo", "Other", "Demo"), ("Other",)])
+def test_discovery_requires_one_exact_target_and_closes_on_error(monkeypatch, names):
+    calendars = [SimpleNamespace(name=name, search=Mock()) for name in names]
+    client = fake_caldav(monkeypatch, calendars)
+    message = "Multiple" if len(names) > 1 else "not found"
+    with pytest.raises(sync.SyncError, match=message) as error:
+        sync.connect_target_calendar("https://example.invalid", "", "", "Demo")
+    assert "Other" not in str(error.value)
+    for calendar in calendars:
+        calendar.search.assert_not_called()
+    client.close.assert_called_once_with()
+
+
+def test_discovery_evaluates_each_name_once_and_returns_the_unique_match(monkeypatch):
+    target = SimpleNamespace(get_display_name=Mock(return_value="Demo"))
+    other = SimpleNamespace(get_display_name=Mock(return_value="demo"))
+    client = fake_caldav(monkeypatch, [target, other])
+    result = sync.connect_target_calendar("https://example.invalid", "", "", "Demo")
+    assert result == (client, target)
+    target.get_display_name.assert_called_once_with()
+    other.get_display_name.assert_called_once_with()
+    client.close.assert_not_called()
+
+
+def test_missing_display_name_is_not_the_literal_string_none(monkeypatch):
+    unnamed = SimpleNamespace(get_display_name=lambda: None)
+    client = fake_caldav(monkeypatch, [unnamed])
+    with pytest.raises(sync.SyncError, match="not found"):
+        sync.connect_target_calendar("https://example.invalid", "", "", "None")
+    client.close.assert_called_once_with()
+
+
+def test_blank_destination_cannot_select_an_unnamed_calendar(monkeypatch):
+    factory = Mock()
+    monkeypatch.setitem(sys.modules, "caldav", SimpleNamespace(DAVClient=factory))
+    with pytest.raises(sync.SyncError, match="nonempty"):
+        sync.connect_target_calendar("https://example.invalid", "", "", "  ")
+    factory.assert_not_called()

@@ -63,6 +63,34 @@ Apply creates and updates without deletion:
 python scripts/sjtu_calendar_sync.py --apply
 ```
 
+### When a preview cannot confirm deletion / 预览无法确认删除
+
+If the preview says `Source completeness verified: no`, treat the list of stale events
+as provisional. A missing page can hide current events. No deletion confirmation is
+generated. Use a narrower date range or a larger page size and review a fresh preview.
+A name shared by two CalDAV calendars stops discovery before any calendar is selected.
+Choose an exact, unique display name in your calendar app.
+
+如果分页信息相互矛盾、显示还有其他页或返回重复的来源编号，预览会禁用删除确认。
+请核对日期范围和页大小，再次预览。若两个目标日历同名，请先在日历应用里确认并选择唯一的显示名称。
+脚本不再列出账户里的其他日历名称。
+
+To exercise three incomplete responses locally without signing in, run these checks
+from the repository in a development environment.
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest -q -k uncertain_feed
+```
+
+The tests use synthetic events, a mocked feed and an in-memory calendar. They check that
+the preview shows the following lines and never calls the calendar writer.
+
+```text
+  Source completeness verified: no
+  Deletion disabled. Review the source range and page size, then preview again.
+```
+
 ### Confirming stale events / 核对过期日程
 
 Run a fresh preview. If the source is complete and there are deletion candidates, check
