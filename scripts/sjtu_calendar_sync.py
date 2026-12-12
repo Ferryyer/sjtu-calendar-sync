@@ -319,7 +319,8 @@ def authenticate_sjtu(session: Any, cache_session: bool) -> None:
 def fetch_source_events(
     session: Any, days_before: int, days_after: int, page_size: int
 ) -> tuple[list[SourceEvent], bool, datetime, datetime]:
-    now = datetime.now(SHANGHAI_TZ)
+    # SJTU accepts hour-aligned bounds. Search CalDAV over that exact same interval.
+    now = datetime.now(SHANGHAI_TZ).replace(minute=0, second=0, microsecond=0)
     window_start = now - timedelta(days=days_before)
     window_end = now + timedelta(days=days_after)
     response = session.get(
@@ -504,7 +505,45 @@ def deletion_label(resource: Any) -> str:
     )
 
 
-def print_plan(plan: SyncPlan, source_complete: bool) -> None:
+def deletion_confirmation(
+    plan: SyncPlan,
+    username: str,
+    calendar_url: str,
+    calendar_name: str,
+    window_start: datetime,
+    window_end: datetime,
+) -> str:
+    """Bind the confirmation to this account, calendar, window and managed events."""
+
+    def source_key(event: SourceEvent) -> tuple[str, ...]:
+        return (
+            event.managed_id,
+            event.title,
+            normalize_time(event.starts_at),
+            normalize_time(event.ends_at),
+            event.location,
+        )
+
+    def resource_key(resource: Any) -> tuple[str, str]:
+        # Duplicate resources can have the same marker and UID, but distinct URLs.
+        url = str(getattr(resource, "url", None) or "")
+        component = get_component(resource)
+        return url, hashlib.sha256(component.to_ical()).hexdigest()
+
+    snapshot = {
+        "target": (username, calendar_url, calendar_name),
+        "window": (normalize_time(window_start), normalize_time(window_end)),
+        "creates": sorted(source_key(event) for event in plan.creates),
+        "updates": sorted((resource_key(r), source_key(e)) for r, e in plan.updates),
+        "unchanged": sorted(resource_key(r) for r, _ in plan.unchanged),
+        "deletes": sorted(resource_key(r) for r in plan.deletes),
+    }
+    payload = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+    digest = hashlib.sha256(payload).hexdigest()[:24]
+    return f"DELETE-{len(plan.deletes)}-{digest}"
+
+
+def print_plan(plan: SyncPlan, source_complete: bool, confirmation: str | None = None) -> None:
     print("\nSync preview")
     print(f"  Create:    {len(plan.creates)}")
     print(f"  Update:    {len(plan.updates)}")
@@ -518,20 +557,25 @@ def print_plan(plan: SyncPlan, source_complete: bool) -> None:
         print(f"    ~ {event_label(event)}")
     for resource in plan.deletes:
         print(f"    - {deletion_label(resource)}")
-    if plan.deletes:
-        print(f"  Deletion confirmation token: DELETE-{len(plan.deletes)}")
+    if source_complete and plan.deletes and confirmation:
+        print(f"  Deletion confirmation token: {confirmation}")
 
 
-def validate_apply_safety(args: argparse.Namespace, plan: SyncPlan, source_complete: bool) -> None:
+def validate_apply_safety(
+    args: argparse.Namespace,
+    plan: SyncPlan,
+    source_complete: bool,
+    confirmation: str | None = None,
+) -> None:
     if not args.apply or not args.delete_stale:
         return
     if not source_complete:
         raise SyncError("Source completeness is not verified; refusing stale-event deletion")
-    if plan.deletes:
-        expected = f"DELETE-{len(plan.deletes)}"
-        if args.confirm_delete != expected:
+    if plan.deletes or args.confirm_delete is not None:
+        if not confirmation or args.confirm_delete != confirmation:
             raise SyncError(
-                f"Deletion requires --confirm-delete {expected}. No changes were applied."
+                "Deletion confirmation does not match the current plan. "
+                "Run a fresh preview and review the changes. No changes were applied."
             )
 
 
@@ -589,7 +633,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--confirm-delete",
-        metavar="DELETE-N",
+        metavar="DELETE-N-DIGEST",
         help="Plan-specific deletion token printed by the preview",
     )
     parser.add_argument(
@@ -646,8 +690,18 @@ def run(args: argparse.Namespace) -> int:
             event=True,
         )
         plan = build_plan(source_events, existing)
-        print_plan(plan, source_complete)
-        validate_apply_safety(args, plan, source_complete)
+        confirmation = None
+        if source_complete and plan.deletes and (not args.apply or args.delete_stale):
+            confirmation = deletion_confirmation(
+                plan,
+                username,
+                str(getattr(target_calendar, "url", None) or args.caldav_url),
+                args.calendar_name,
+                window_start,
+                window_end,
+            )
+        print_plan(plan, source_complete, confirmation if not args.apply else None)
+        validate_apply_safety(args, plan, source_complete, confirmation)
         if not args.apply:
             print("\nPreview only; no calendar changes were made.")
             return 0

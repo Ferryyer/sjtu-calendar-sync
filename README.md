@@ -63,18 +63,27 @@ Apply creates and updates without deletion:
 python scripts/sjtu_calendar_sync.py --apply
 ```
 
-To delete stale events, first preview the plan. The preview prints a token such as
-`DELETE-3`. Rerun only after checking every listed deletion:
+### Confirming stale events / 核对过期日程
+
+Run a fresh preview. If the source is complete and there are deletion candidates, check
+each event before copying the **entire** `DELETE-N-DIGEST` value from your terminal.
+Only after approving the listed changes, replace the placeholder below.
 
 ```bash
 python scripts/sjtu_calendar_sync.py \
   --apply \
   --delete-stale \
-  --confirm-delete DELETE-3
+  --confirm-delete "DELETE-N-DIGEST"
 ```
 
-The deletion count is tied to the current plan. If the plan changes, the command stops
-before applying any changes.
+The confirmation covers the account, destination calendar, time window and managed
+events in the plan. Both queries use Shanghai time rounded down to the hour.
+If the hour or the plan changes, run a new preview. Old count-only values are rejected
+before any writes. The check compares two snapshots and does not lock the remote calendar.
+
+删除前请重新预览，逐项核对拟删除的日程。仅在来源完整且确有候选项时，终端会显示完整确认码。
+确认码绑定账户、目标日历、按上海时间整点对齐的查询窗口和计划内的受管事件。跨整点、日期范围
+或事件发生变化后须重新预览，删除数量相同也一样。旧版仅含数量的确认码已停用。
 
 ## Optional session cache
 
