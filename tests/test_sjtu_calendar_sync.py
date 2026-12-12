@@ -4,6 +4,8 @@ import importlib.util
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -155,10 +157,10 @@ def test_source_completeness_is_conservative(data, count, expected):
     assert sync.source_response_is_complete(data, count, 200) is expected
 
 
-def test_delete_confirmation_is_plan_specific():
+def test_count_only_confirmation_is_rejected():
     args = sync.parse_args(["--apply", "--delete-stale", "--confirm-delete", "DELETE-1"])
     plan = sync.SyncPlan(deletes=[object(), object()])
-    with pytest.raises(sync.SyncError, match="DELETE-2"):
+    with pytest.raises(sync.SyncError, match="fresh preview"):
         sync.validate_apply_safety(args, plan, source_complete=True)
 
 
@@ -171,3 +173,101 @@ def test_incomplete_source_blocks_deletion():
 
 def test_cookie_cache_age_constant_is_twelve_hours():
     assert sync.COOKIE_MAX_AGE_SECONDS == int(timedelta(hours=12).total_seconds())
+
+
+def test_preview_binds_confirmation_to_plan_and_target(monkeypatch, capsys):
+    source = event()
+    start = source.starts_at - timedelta(days=1)
+    end = source.ends_at + timedelta(days=1)
+    first = FakeResource(component_for(event(source_id="stale-one")))
+    first.url = "one.ics"
+    second = FakeResource(component_for(event(source_id="stale-two")))
+    second.url = "two.ics"
+    target = SimpleNamespace(url="calendar-a", search=Mock(return_value=[first, second]))
+    session = Mock()
+    client = Mock()
+    feed = Mock(return_value=([source], True, start, end))
+    monkeypatch.setattr(sync, "build_http_session", lambda: session)
+    monkeypatch.setattr(sync, "authenticate_sjtu", Mock())
+    monkeypatch.setattr(sync, "fetch_source_events", feed)
+    account = Mock(return_value=("demo", ""))
+    monkeypatch.setattr(sync, "get_caldav_credentials", account)
+    monkeypatch.setattr(sync, "connect_target_calendar", lambda *args: (client, target))
+    apply = Mock()
+    monkeypatch.setattr(sync, "apply_plan", apply)
+    args = sync.parse_args([])
+
+    def preview():
+        assert sync.run(args) == 0
+        output = capsys.readouterr().out
+        return next(
+            (line.split()[-1] for line in output.splitlines() if "confirmation token" in line),
+            None,
+        )
+
+    token = preview()
+    assert token and token.startswith("DELETE-2-")
+    assert all(value not in token for value in ("Calculus", "demo", "calendar-a", "one.ics"))
+    target.search.return_value = [second, first]
+    assert preview() == token
+    account.return_value = ("other", "")
+    assert preview() != token
+    account.return_value = ("demo", "")
+    target.url = "calendar-b"
+    assert preview() != token
+    target.url = "calendar-a"
+    feed.return_value = ([source], True, start, end + timedelta(days=1))
+    assert preview() != token
+    feed.return_value = ([event(title="Renamed")], True, start, end)
+    assert preview() != token
+    target.search.return_value = [first, second, FakeResource(component_for(source))]
+    feed.return_value = ([source], True, start, end)
+    no_change = preview()
+    assert no_change != token
+    feed.return_value = ([event(location="Room 202")], True, start, end)
+    assert preview() != no_change
+    target.search.return_value = [first, second]
+    feed.return_value = ([source], False, start, end)
+    assert preview() is None
+    feed.return_value = ([source], True, start, end)
+    first.url = "replacement.ics"
+    assert preview() != token
+    first.url = "one.ics"
+    first.component = component_for(event(source_id="different"))
+    assert preview() != token
+    apply.assert_not_called()
+
+    # Exercise only the in-memory plan boundary. No network or writes.
+    args.apply = args.delete_stale = True
+    args.confirm_delete = token
+    with pytest.raises(sync.SyncError, match="preview"):
+        sync.run(args)
+    assert "confirmation token" not in capsys.readouterr().out
+    target.search.return_value = []
+    with pytest.raises(sync.SyncError, match="preview"):
+        sync.run(args)
+    target.search.return_value = [first, second]
+    first.component = component_for(event(source_id="stale-one"))
+    args.confirm_delete = "DELETE-2"
+    with pytest.raises(sync.SyncError, match="preview"):
+        sync.run(args)
+    apply.assert_not_called()
+    args.confirm_delete = token
+    assert sync.run(args) == 0
+    apply.assert_called_once()
+    assert session.close.call_count == client.close.call_count == target.search.call_count
+
+
+def test_source_and_target_windows_use_the_same_hour():
+    session = Mock()
+    session.get.return_value.json.return_value = {
+        "data": {
+            "events": [
+                {"id": "demo", "startTime": "2026-09-22 08:00", "endTime": "2026-09-22 10:00"}
+            ]
+        }
+    }
+    _, _, start, end = sync.fetch_source_events(session, 2, 3, 100)
+    params = session.get.call_args.kwargs["params"]
+    assert start == datetime.fromisoformat(params["startDate"]).replace(tzinfo=sync.SHANGHAI_TZ)
+    assert end == datetime.fromisoformat(params["endDate"]).replace(tzinfo=sync.SHANGHAI_TZ)

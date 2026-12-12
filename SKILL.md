@@ -20,7 +20,7 @@ terminal prompts.
   asks to write calendar changes.
 - Require a fresh preview, verified source completeness, and explicit user authorization
   immediately before deletion. When the preview lists stale events, deletion requires
-  `--apply`, `--delete-stale`, and the preview's `--confirm-delete DELETE-N` token.
+  `--apply`, `--delete-stale`, and the preview's `--confirm-delete DELETE-N-DIGEST` token.
 - Never request, display, log, or save a password, cookie, QR payload, or authentication
   URL in chat. Keep private CalDAV URLs and credential values in the user's terminal.
   Let the user scan the QR code locally and enter secrets in the terminal.
@@ -34,7 +34,7 @@ terminal prompts.
 1. Run `python3 scripts/sjtu_calendar_sync.py` to preview the requested target and date window.
 2. Report create, update, unchanged, and stale/duplicate managed-event counts and whether source completeness was verified.
 3. Confirm the user wants creates and updates before rerunning with `--apply`. For stale-event cleanup, first show the exact items and token from a fresh preview, then obtain explicit authorization immediately before deletion.
-4. Apply with the same target and window. Use `--apply` for creates and updates. For approved cleanup with deletion candidates, also pass `--delete-stale --confirm-delete DELETE-N` using the confirmed token.
+4. Apply with the same target and window. Use `--apply` for creates and updates. For approved cleanup with deletion candidates, also pass `--delete-stale --confirm-delete DELETE-N-DIGEST` using the full token from that preview. A changed plan or a new hour requires a new preview and approval. Never construct a token from the count.
 5. Report the outcome. If a write fails or the preview needs to change, get a fresh preview before proposing another apply.
 
 ## Condition-Triggered Reference Routing
