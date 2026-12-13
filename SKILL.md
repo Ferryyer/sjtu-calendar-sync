@@ -32,7 +32,7 @@ terminal prompts.
 ## Preview, confirm, and apply
 
 1. Run `python3 scripts/sjtu_calendar_sync.py` to preview the requested target and date window.
-2. Report create, update, unchanged, and stale/duplicate managed-event counts and whether source completeness was verified.
+2. Report create, update, unchanged, stale and duplicate counts separately, along with source completeness. For each duplicate, compare the extra and retained fingerprints. Stop on conflicting ownership or target snapshots. A short fingerprint is only a display label.
 3. Confirm the user wants creates and updates before rerunning with `--apply`. For stale-event cleanup, first show the exact items and token from a fresh preview, then obtain explicit authorization immediately before deletion.
 4. Apply with the same target and window. Use `--apply` for creates and updates. For approved cleanup with deletion candidates, also pass `--delete-stale --confirm-delete DELETE-N-DIGEST` using the full token from that preview. A changed plan or a new hour requires a new preview and approval. Never construct a token from the count.
 5. Report the outcome. If a write fails or the preview needs to change, get a fresh preview before proposing another apply.
