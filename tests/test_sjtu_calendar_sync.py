@@ -687,3 +687,214 @@ def test_one_sided_windows_remain_available(before, after):
     start, end = sync.sync_window(args.days_before, args.days_after)
     assert (start.minute, end.minute) == (0, 0)
     assert end - start == timedelta(days=before + after)
+
+
+def all_day_row(end, *, start="2028-02-28 00:00", flag=True):
+    return {"id": "demo", "startTime": start, "endTime": end, "allDay": flag, "title": "Workshop"}
+
+
+@pytest.mark.parametrize(
+    "end, exclusive",
+    [
+        ("2028-02-28 00:00", date(2028, 2, 29)),
+        ("2028-02-28 23:59", date(2028, 2, 29)),
+        ("2028-02-29 00:00", date(2028, 2, 29)),
+        ("2028-02-29 12:00", date(2028, 3, 1)),
+        ("2028-03-01 00:00", date(2028, 3, 1)),
+        ("2028-03-01 00:01", date(2028, 3, 2)),
+    ],
+)
+def test_all_day_overlap_and_exclusive_end_round_trip(end, exclusive):
+    source = sync.parse_source_event(all_day_row(end))
+    assert type(source.starts_at) is date and type(source.ends_at) is date
+    assert source.ends_at == exclusive
+    fake = FakeCalendar()
+    sync.create_event(fake, source)
+    component = Calendar.from_ical(fake.payload).walk("VEVENT")[0]
+    assert component.decoded("DTEND") == exclusive
+    assert b"DTEND;VALUE=DATE:" in component.to_ical()
+    resource = FakeResource(component)
+    assert sync.build_plan([source], [resource]).unchanged == [(resource, source)]
+
+
+@pytest.mark.parametrize("flag", [True, "true", " TRUE ", 1, "1"])
+def test_all_day_flags_do_not_turn_into_times(flag):
+    source = sync.parse_source_event(all_day_row("2028-02-29 18:00", flag=flag))
+    assert source.ends_at == date(2028, 3, 1)
+
+
+@pytest.mark.parametrize("flag", [False, "false", " FALSE ", 0, "0"])
+def test_timed_events_keep_exact_times_across_midnight(flag):
+    source = sync.parse_source_event(all_day_row("2028-02-29 00:01", flag=flag))
+    assert source.ends_at == datetime(2028, 2, 29, 0, 1, tzinfo=sync.SHANGHAI_TZ)
+    assert "2028-02-29T00:01" in sync.event_label(source)
+
+
+@pytest.mark.parametrize("value", [None, "yes", "maybe", "", 2, -1, 0.0, [], {}])
+def test_ambiguous_all_day_flag_stops_planning(value):
+    with pytest.raises(sync.SyncError, match="allDay"):
+        sync.parse_source_event(all_day_row("2028-02-29 00:01", flag=value))
+
+
+def test_all_day_backwards_or_unrepresentable_end_is_rejected():
+    for row in [
+        all_day_row("2028-02-27 00:00"),
+        all_day_row("2028-02-28 10:00", start="2028-02-28 11:00"),
+        all_day_row("9999-12-31 23:59"),
+    ]:
+        with pytest.raises(sync.SyncError, match="end"):
+            sync.parse_source_event(row)
+
+
+@pytest.mark.parametrize("all_day", [True, False])
+@pytest.mark.parametrize("with_editor", [True, False])
+def test_equivalent_durations_stay_unchanged_and_real_edits_have_one_end(all_day, with_editor):
+    source = sync.parse_source_event(all_day_row("2028-03-01 00:00")) if all_day else event()
+    component = component_for(source)
+    del component["dtend"]
+    component.add("duration", source.ends_at - source.starts_at)
+    target = SimpleNamespace(icalendar_component=component, save=Mock())
+    if with_editor:
+        target.edit_icalendar_component = lambda: nullcontext(component)
+    assert sync.build_plan([source], [target]).unchanged == [(target, source)]
+    target.save.assert_not_called()
+    sync.set_component_property(component, "summary", "Previously scheduled")
+    assert sync.build_plan([source], [target]).updates == [(target, source)]
+    sync.update_event(target, source)
+    target.save.assert_called_once_with(no_create=True)
+    assert "duration" not in component
+    assert component.decoded("dtend") == source.ends_at
+    assert sync.source_matches_resource(source, target)
+
+
+def test_implicit_all_day_duration_is_one_day_without_rewriting_the_event():
+    source = sync.parse_source_event(all_day_row("2028-02-28 00:00"))
+    target = FakeResource(component_for(source))
+    del target.component["dtend"]
+    before = target.component.to_ical()
+    assert sync.build_plan([source], [target]).unchanged == [(target, source)]
+    assert before == target.component.to_ical()
+    assert "2028-02-28" in sync.deletion_label(target)
+    assert "2028-02-29" not in sync.deletion_label(target)
+
+
+def test_multi_day_previews_show_the_last_occupied_date_and_no_exclusive_date(capsys):
+    source = sync.parse_source_event(all_day_row("2028-03-01 23:59"))
+    original = FakeResource(component_for(source))
+    for text in (sync.event_label(source), sync.deletion_label(original)):
+        assert "2028-02-28" in text and "2028-03-01" in text
+        assert "2028-03-02" not in text and "all day" in text
+    sync.print_plan(sync.build_plan([source], []), True)
+    assert "2028-03-01" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("kind", ["both", "short", "date-time", "backwards", "repeated"])
+def test_invalid_managed_time_fields_require_review_even_for_stale_items(kind):
+    source = sync.parse_source_event(all_day_row("2028-03-01 00:00"))
+    target = FakeResource(component_for(source))
+    if kind == "both":
+        target.component.add("duration", timedelta(days=1))
+    elif kind == "short":
+        del target.component["dtend"]
+        target.component.add("duration", timedelta(hours=2))
+    elif kind == "date-time":
+        sync.set_component_property(target.component, "dtend", datetime(2028, 3, 1))
+    elif kind == "backwards":
+        sync.set_component_property(target.component, "dtend", date(2028, 2, 1))
+    else:
+        target.component.add("dtend", date(2028, 3, 2))
+    for current in ([], [source]):
+        with pytest.raises(sync.SyncError, match="time"):
+            sync.build_plan(current, [target])
+    del target.component[sync.MANAGED_PROPERTY]
+    assert sync.build_plan([], [target]).deletes == []
+
+
+@pytest.mark.parametrize(
+    "start, hour",
+    [
+        (datetime(2026, 3, 8, 1, 30), 3),
+        (datetime(2026, 11, 1, 1, 30, fold=1), 2),
+    ],
+)
+def test_hourly_duration_uses_elapsed_time_even_during_clock_changes(start, hour):
+    zone = ZoneInfo("America/New_York")
+    event = Event()
+    event.add("dtstart", start.replace(tzinfo=zone))
+    event.add("duration", timedelta(hours=1))
+    first, last = sync.event_interval(event)
+    assert (last.hour, last.minute) == (hour, 30)
+    assert last.timestamp() - first.timestamp() == 3600
+
+
+def test_equal_instants_in_different_time_zones_match():
+    source = sync.parse_source_event(
+        {
+            "id": "a",
+            "title": "Course",
+            "startTime": "2028-03-02 23:30",
+            "endTime": "2028-03-03 00:30",
+        }
+    )
+    target = Event()
+    target.add("summary", "Course")
+    target.add(sync.MANAGED_PROPERTY, source.managed_id)
+    target.add("dtstart", source.starts_at.astimezone(ZoneInfo("UTC")))
+    target.add("dtend", source.ends_at)
+    assert sync.source_matches_resource(source, FakeResource(target))
+
+
+def test_offline_demo_exercises_the_preview_without_any_session_or_writes(monkeypatch, capsys):
+    unexpected = Mock(side_effect=AssertionError("demo tried a live operation"))
+    for name in (
+        "build_http_session",
+        "get_caldav_credentials",
+        "connect_target_calendar",
+        "show_qr_and_wait",
+        "cookie_cache_path",
+        "clear_cookie_cache",
+        "apply_plan",
+    ):
+        monkeypatch.setattr(sync, name, unexpected)
+    assert sync.main(["--demo"]) == 0
+    unexpected.assert_not_called()
+    text = capsys.readouterr().out
+    assert "2028-02-28 through 2028-03-01, all day" in text
+    assert "2028-03-03T00:30:00+08:00" in text
+    assert "Create:    2" in text
+    assert "confirmation token" not in text
+    assert "demo-workshop" not in text
+
+
+@pytest.mark.parametrize("extra", [["--cache-session"], ["--logout"], ["--days-before", "2"]])
+def test_offline_demo_cannot_be_combined_with_live_options(extra, monkeypatch):
+    monkeypatch.setattr(sync, "run", Mock(side_effect=AssertionError("unexpected operation")))
+    with pytest.raises(SystemExit) as error:
+        sync.main(["--demo", *extra])
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "start,other",
+    [
+        (None, {}),
+        (date.max, {}),
+        (date.max, {"duration": timedelta(days=1)}),
+        (date(2028, 2, 28), {"dtstart": date(2028, 2, 28)}),
+        (date(2028, 2, 28), {"duration": timedelta(0)}),
+        (date(2028, 2, 28), {"duration": timedelta(hours=-1)}),
+        (datetime(2028, 2, 28), {"dtend": datetime(2028, 2, 29, tzinfo=ZoneInfo("UTC"))}),
+        (
+            datetime(2028, 2, 28, tzinfo=ZoneInfo("UTC")),
+            {"dtend": datetime(2028, 2, 28, 1, tzinfo=sync.SHANGHAI_TZ)},
+        ),
+    ],
+)
+def test_invalid_interval_does_not_supply_a_guess_for_managed_events(start, other):
+    component = Event()
+    if start is not None:
+        component.add("dtstart", start)
+    for key, value in other.items():
+        component.add(key, value)
+    with pytest.raises(sync.SyncError, match="time"):
+        sync.event_interval(component)

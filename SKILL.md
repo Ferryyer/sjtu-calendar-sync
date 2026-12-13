@@ -5,7 +5,7 @@ description: >-
   Use when the user wants to preview, sync, clean up, or troubleshoot SJTU course schedules or campus events, including JAccount QR login, preview-first sync with --apply, stale-event cleanup with --delete-stale, and session-cache tasks with --cache-session or --logout.
   触发词：上海交大日程同步、SJTU 课表导入 iCloud 苹果日历、JAccount 扫码登录、日历 CalDAV 单向同步、交大日历预览与清理。
   Do NOT use for Google Calendar OAuth-only APIs, two-way editing of SJTU source schedules, modifying events lacking X-SJTU-CALENDAR-SYNC-ID, or destructive writes without explicit user confirmation.
-compatibility: Requires Python 3.11+, interactive terminal QR scan for JAccount login, and CalDAV credentials
+compatibility: Python 3.11+ with Shanghai time zone data. Live previews also require interactive JAccount QR login and CalDAV credentials.
 ---
 
 # SJTU Calendar Sync
@@ -13,6 +13,12 @@ compatibility: Requires Python 3.11+, interactive terminal QR scan for JAccount 
 Run `scripts/sjtu_calendar_sync.py` from this skill directory. The command uses
 interactive JAccount QR login and reads CalDAV credentials from the environment or
 terminal prompts.
+
+For a walkthrough without accounts, run `python3 scripts/sjtu_calendar_sync.py --demo`
+alone. This uses synthetic data. Always obtain a fresh live preview for real changes.
+Review the last occupied day of each all-day event and both Shanghai times for timed
+events with the user before any write. See [reading dates](README.md#reading-dates--如何核对日期)
+for the source convention.
 
 ## Safety invariants
 

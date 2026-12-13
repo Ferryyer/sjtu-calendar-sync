@@ -103,6 +103,19 @@ def stable_source_id(raw_event: Mapping[str, Any]) -> str:
     )
 
 
+def source_all_day(value: Any) -> bool:
+    """Never silently turn a malformed date flag into a timed event."""
+    if isinstance(value, bool):
+        return value
+    if type(value) is int and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        flag = value.strip().casefold()
+        if flag in ("true", "false", "0", "1"):
+            return flag in ("true", "1")
+    raise SyncError("SJTU event has an ambiguous allDay flag")
+
+
 def parse_source_event(raw_event: Mapping[str, Any]) -> SourceEvent:
     try:
         starts_at = datetime.strptime(str(raw_event["startTime"]), "%Y-%m-%d %H:%M")
@@ -110,19 +123,22 @@ def parse_source_event(raw_event: Mapping[str, Any]) -> SourceEvent:
     except (KeyError, TypeError, ValueError) as exc:
         raise SyncError("SJTU event has an invalid startTime or endTime") from exc
 
-    all_day = str(raw_event.get("allDay", "false")).lower() == "true"
+    all_day = source_all_day(raw_event.get("allDay", False))
+    if ends_at < starts_at or (not all_day and ends_at == starts_at):
+        raise SyncError("SJTU event has an invalid end time")
     if all_day:
-        start_date = starts_at.date()
-        end_date = ends_at.date()
-        if end_date <= start_date:
-            end_date = start_date + timedelta(days=1)
-        start_value: date | datetime = start_date
-        end_value: date | datetime = end_date
+        start_value: date | datetime = starts_at.date()
+        end_value: date | datetime = ends_at.date()
+        # A later midnight is exclusive. A partial final date occupies that day.
+        # Keep the single-day convention when both dates are identical.
+        if end_value == start_value or ends_at.hour or ends_at.minute:
+            try:
+                end_value += timedelta(days=1)
+            except OverflowError as exc:
+                raise SyncError("SJTU all-day end date is out of range") from exc
     else:
         start_value = starts_at.replace(tzinfo=SHANGHAI_TZ)
         end_value = ends_at.replace(tzinfo=SHANGHAI_TZ)
-        if end_value <= start_value:
-            raise SyncError("Timed SJTU event ends before it starts")
 
     return SourceEvent(
         source_id=stable_source_id(raw_event),
@@ -445,16 +461,55 @@ def component_text(resource: Any, name: str, default: str = "") -> str:
     return default if value is None else str(value)
 
 
-def component_time(resource: Any, name: str) -> date | datetime | None:
-    value = get_component(resource).get(name)
-    return getattr(value, "dt", value)
+def event_interval(component: Any) -> tuple[date | datetime, date | datetime]:
+    """Interpret an individual VEVENT without changing its properties (RFC 5545 §3.6.1)."""
+    invalid = "Ambiguous managed event time fields. Review the event manually."
+    try:
+        start = component.decoded("dtstart")
+        if not isinstance(start, date):
+            raise SyncError(invalid)
+        timed = isinstance(start, datetime)
+        if "dtend" in component:
+            if "duration" in component:
+                raise SyncError(invalid)
+            end = component.decoded("dtend")
+            if not isinstance(end, date) or isinstance(end, datetime) != timed:
+                raise SyncError(invalid)
+            if timed:
+                if (start.tzinfo is None) != (end.tzinfo is None):
+                    raise SyncError(invalid)
+                if start.tzinfo is not None:
+                    if end.astimezone(UTC) <= start.astimezone(UTC):
+                        raise SyncError(invalid)
+                    return start, end
+            if end <= start:
+                raise SyncError(invalid)
+        elif "duration" in component:
+            duration = component.decoded("duration")
+            if not isinstance(duration, timedelta) or duration <= timedelta(0):
+                raise SyncError(invalid)
+            if not timed and (duration.seconds or duration.microseconds):
+                raise SyncError(invalid)
+            # Apply calendar days first, then elapsed time across any offset transition.
+            end = start + timedelta(days=duration.days) if duration.days else start
+            elapsed = timedelta(seconds=duration.seconds, microseconds=duration.microseconds)
+            if timed and start.tzinfo is not None:
+                end = (end.astimezone(UTC) + elapsed).astimezone(start.tzinfo)
+            else:
+                end += elapsed
+        else:
+            end = start if timed else start + timedelta(days=1)
+        return start, end
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
+        raise SyncError(invalid) from exc
 
 
 def source_matches_resource(source: SourceEvent, resource: Any) -> bool:
+    start, end = event_interval(get_component(resource))
     return (
         normalize_text(component_text(resource, "summary")) == source.title
-        and normalize_time(component_time(resource, "dtstart")) == normalize_time(source.starts_at)
-        and normalize_time(component_time(resource, "dtend")) == normalize_time(source.ends_at)
+        and normalize_time(start) == normalize_time(source.starts_at)
+        and normalize_time(end) == normalize_time(source.ends_at)
         and normalize_text(component_text(resource, "location")) == source.location
         and component_text(resource, MANAGED_PROPERTY) == source.managed_id
     )
@@ -489,6 +544,7 @@ def target_marker(resource: Any, expected_uids: Mapping[str, str]) -> str:
                 or any(key in component for key in recurrence)
             ):
                 raise SyncError("Managed event belongs to a series or group. Review it manually.")
+            event_interval(component)
             marker = str(value)
         expected = expected_uids.get(str(component.get("uid") or ""))
         if expected and value != expected:
@@ -576,24 +632,23 @@ def create_event(target_calendar: Any, source: SourceEvent) -> Any:
     return target_calendar.add_event(calendar_data.to_ical().decode("utf-8"), no_overwrite=True)
 
 
+def _update_fields(component: Any, source: SourceEvent) -> None:
+    set_component_property(component, "summary", source.title)
+    set_component_property(component, "dtstart", source.starts_at)
+    # A VEVENT may have either DURATION or DTEND, never both.
+    set_component_property(component, "duration", None)
+    set_component_property(component, "dtend", source.ends_at)
+    set_component_property(component, "location", source.location)
+    set_component_property(component, MANAGED_PROPERTY, source.managed_id)
+
+
 def update_event(resource: Any, source: SourceEvent) -> None:
     editor = getattr(resource, "edit_icalendar_component", None)
     if callable(editor):
         with editor() as component:
-            set_component_property(component, "summary", source.title)
-            set_component_property(component, "dtstart", source.starts_at)
-            set_component_property(component, "dtend", source.ends_at)
-            set_component_property(component, "location", source.location)
-            set_component_property(component, MANAGED_PROPERTY, source.managed_id)
-        resource.save(no_create=True)
-        return
-
-    component = resource.icalendar_component
-    set_component_property(component, "summary", source.title)
-    set_component_property(component, "dtstart", source.starts_at)
-    set_component_property(component, "dtend", source.ends_at)
-    set_component_property(component, "location", source.location)
-    set_component_property(component, MANAGED_PROPERTY, source.managed_id)
+            _update_fields(component, source)
+    else:
+        _update_fields(resource.icalendar_component, source)
     resource.save(no_create=True)
 
 
@@ -635,16 +690,24 @@ def connect_target_calendar(url: str, username: str, password: str, name: str) -
         raise
 
 
+def interval_label(start: date | datetime, end: date | datetime) -> str:
+    if isinstance(start, datetime):
+        return f"{normalize_time(start)} to {normalize_time(end)}"
+    last = end - timedelta(days=1)
+    dates = str(start) if start == last else f"{start} through {last}"
+    return f"{dates}, all day"
+
+
 def event_label(source: SourceEvent) -> str:
-    return f"{source.title} ({normalize_time(source.starts_at)})"
+    return f"{source.title} ({interval_label(source.starts_at, source.ends_at)})"
 
 
 def deletion_label(resource: Any) -> str:
     summary = normalize_text(component_text(resource, "summary", "Untitled event"))
-    start = normalize_time(component_time(resource, "dtstart")) or "unknown time"
+    interval = interval_label(*event_interval(get_component(resource)))
     # Distinguish equal-looking copies without exposing calendar URLs or raw UIDs.
     fingerprint = hashlib.sha256(json.dumps(resource_key(resource)).encode()).hexdigest()[:10]
-    return f"{summary} ({start}) [{fingerprint}]"
+    return f"{summary} ({interval}) [{fingerprint}]"
 
 
 def deletion_confirmation(
@@ -767,9 +830,36 @@ def get_caldav_credentials(args: argparse.Namespace) -> tuple[str, str]:
     return username, password
 
 
+def demo_preview() -> None:
+    """Run the normal parser and planner against built-in events and an empty target."""
+    examples = [
+        {
+            "id": "demo-workshop",
+            "title": "Workshop",
+            "allDay": True,
+            "startTime": "2028-02-28 00:00",
+            "endTime": "2028-03-01 23:59",
+        },
+        {
+            "id": "demo-lab",
+            "title": "Evening lab",
+            "allDay": False,
+            "startTime": "2028-03-02 23:30",
+            "endTime": "2028-03-03 00:30",
+        },
+    ]
+    sources = [parse_source_event(row) for row in examples]
+    print("Offline demo with synthetic events and an empty target.")
+    print_plan(build_plan(sources, []), source_complete=True)
+    print("No sign-in, cache access or calendar changes.")
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Preview or sync SJTU events to a CalDAV calendar. Preview is the default."
+    )
+    parser.add_argument(
+        "--demo", action="store_true", help="Show an offline synthetic preview (use alone)"
     )
     parser.add_argument("--apply", action="store_true", help="Apply creates and updates")
     parser.add_argument(
@@ -782,11 +872,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         metavar="DELETE-N-DIGEST",
         help="Plan-specific deletion token printed by the preview",
     )
-    parser.add_argument(
-        "--calendar-name",
-        default=os.environ.get("CALDAV_CALENDAR_NAME", "SJTU Calendar"),
-    )
-    parser.add_argument("--caldav-url", default=os.environ.get("CALDAV_URL", DEFAULT_CALDAV_URL))
+    parser.add_argument("--calendar-name")
+    parser.add_argument("--caldav-url")
     parser.add_argument("--caldav-user", help="CalDAV username; prefer CALDAV_USERNAME")
     parser.add_argument("--days-before", type=int, default=30)
     parser.add_argument("--days-after", type=int, default=30)
@@ -802,6 +889,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Delete the local cookie cache and exit",
     )
     args = parser.parse_args(argv)
+    if args.demo:
+        if len(sys.argv[1:] if argv is None else argv) != 1:
+            parser.error("--demo must be used alone")
+        return args
+    if args.calendar_name is None:
+        args.calendar_name = os.environ.get("CALDAV_CALENDAR_NAME", "SJTU Calendar")
+    if args.caldav_url is None:
+        args.caldav_url = os.environ.get("CALDAV_URL", DEFAULT_CALDAV_URL)
     if args.delete_stale and not args.apply:
         parser.error("--delete-stale requires --apply")
     if args.confirm_delete and not args.delete_stale:
@@ -817,6 +912,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def run(args: argparse.Namespace) -> int:
+    if args.demo:
+        demo_preview()
+        return 0
     if args.logout:
         message = (
             "Removed local JAccount session cache." if clear_cookie_cache() else "No cache found."
