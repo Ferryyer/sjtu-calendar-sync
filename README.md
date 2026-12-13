@@ -9,6 +9,24 @@ An unofficial, local-first Python CLI and Agent Skill for previewing Shanghai Ji
 The default command is read-only. It does not write calendar events until `--apply` is
 provided, and it cannot delete stale events without a fresh plan-specific confirmation.
 
+## Try a 30-second offline preview · 离线体验
+
+Run this from the project directory with Python 3.11+ and the `Asia/Shanghai` time zone
+available. If the system lacks time zone data, install `tzdata` in your Python environment.
+Use `--demo` on its own. It uses two built-in examples and an empty destination.
+
+```bash
+python3 scripts/sjtu_calendar_sync.py --demo
+```
+
+```text
+    + Workshop (2028-02-28 through 2028-03-01, all day)
+    + Evening lab (2028-03-02T23:30:00+08:00 to 2028-03-03T00:30:00+08:00)
+```
+
+在项目目录运行上面的命令即可看跨闰日的全天活动和跨午夜的定时活动。示例不联网、不登录、
+不读写会话缓存和日历。示例结果不能用于确认实际同步。真实预览需要按下文安装依赖并登录。
+
 ## Install as an Agent Skill
 
 Install into Claude Code, Codex, Cursor, Antigravity, Gemini CLI, or OpenCode:
@@ -157,6 +175,29 @@ The first populated field in `id`, `eventId`, `eventID`, `uuid`, `uid` supplies 
 若同一标识对应不同日程，或标识是布尔值、小数、对象、列表、空白或含控制字符的文本，本轮停止。错误信息不包含原始标识。请核对来源后重新预览，不要手动改写受管标记。
 
 The search starts at the current Shanghai hour minus `--days-before` and ends at that hour plus `--days-after`. Either distance may be zero. At least one must be positive. Empty and out-of-range windows are rejected before login. 查询以当前上海时间的整点为基准，前后天数可单侧为零，两侧同时为零会形成空区间。
+
+### Reading dates · 如何核对日期
+
+A timed event shows both endpoints in Shanghai time. An all-day preview shows the **last
+occupied day**. The [iCalendar end date](https://www.rfc-editor.org/rfc/rfc5545.html#section-3.6.1)
+is exclusive. The table shows the local interpretation of the source feed for an all-day
+event starting on February 28, 2028. An omitted `allDay` flag means timed. A supplied flag
+must be a boolean, integer 0 or 1, or their string equivalents.
+
+| Source end (Shanghai) | Dates shown in the preview | CalDAV `DTEND` |
+| --- | --- | --- |
+| Feb 28 at 00:00 or 23:59 | Feb 28 | Feb 29 |
+| Mar 1 at 00:00 | Feb 28 through Feb 29 | Mar 1 |
+| Mar 1 at 00:01 or 23:59 | Feb 28 through Mar 1 | Mar 2 |
+
+Check these assumptions against the original schedule before approving a write. Older
+versions could omit a partial final day. An equivalent positive `DURATION` or an implicit
+one-day date needs no rewrite. Conflicting end fields on a managed event stop planning.
+
+这里采用本地约定。全天日程起止同日算一天，跨日且恰好在零点结束时不含结束日，
+跨日后仍有活动则包含最后一天。旧版可能少算最后一天，升级后请先预览并与原课表核对。
+定时日程按上海时间显示起止时分。缺失 `allDay` 按定时处理，值只接受布尔值、
+整数 0 或 1 及相应字符串。起止时间倒序或标记含糊时，请先核实来源。
 
 ## Limits
 

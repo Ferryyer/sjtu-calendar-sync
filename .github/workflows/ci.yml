@@ -30,5 +30,7 @@ jobs:
         run: ruff check scripts tests
       - name: Check CLI help without signing in
         run: python scripts/sjtu_calendar_sync.py --help
+      - name: Preview synthetic events without site packages
+        run: python -I -S scripts/sjtu_calendar_sync.py --demo
       - name: Test planning with in-memory calendar fixtures
         run: python -m pytest -q
