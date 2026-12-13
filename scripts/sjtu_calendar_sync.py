@@ -87,14 +87,19 @@ def normalize_time(value: date | datetime | None) -> str:
 
 
 def stable_source_id(raw_event: Mapping[str, Any]) -> str:
+    """Keep the first populated alias, preserving the exact existing identifier."""
     for key in SOURCE_ID_KEYS:
         value = raw_event.get(key)
-        if value not in (None, ""):
+        if value is None or value == "":
+            continue
+        if type(value) is int:
             return str(value)
-    keys = ", ".join(sorted(str(key) for key in raw_event))
+        if isinstance(value, str) and value == value.strip() and value.isprintable():
+            return value
+        # Trimming a malformed identifier or skipping to another alias can change ownership.
+        raise SyncError(f"SJTU {key} is not a stable identifier. Check the source response.")
     raise SyncError(
-        "SJTU event is missing a stable identifier. "
-        f"Available fields: {keys or '(none)'}. Refusing to create unstable events."
+        "SJTU event is missing a stable identifier (id, eventId, eventID, uuid or uid)."
     )
 
 
@@ -368,13 +373,25 @@ def authenticate_sjtu(session: Any, cache_session: bool) -> None:
     raise SyncError("JAccount authentication did not complete")
 
 
+def sync_window(days_before: int, days_after: int) -> tuple[datetime, datetime]:
+    """Return the same nonempty, hour-aligned interval for both calendars."""
+    if any(type(value) is not int or value < 0 for value in (days_before, days_after)):
+        raise SyncError("Day ranges must be non-negative integers")
+    if days_before == days_after == 0:
+        raise SyncError("Empty date range. Choose a positive --days-before or --days-after.")
+    now = datetime.now(SHANGHAI_TZ).replace(minute=0, second=0, microsecond=0)
+    try:
+        return now - timedelta(days=days_before), now + timedelta(days=days_after)
+    except OverflowError as exc:
+        raise SyncError("Date range exceeds the supported calendar dates") from exc
+
+
 def fetch_source_events(
     session: Any, days_before: int, days_after: int, page_size: int
 ) -> tuple[list[SourceEvent], bool, datetime, datetime]:
-    # SJTU accepts hour-aligned bounds. Search CalDAV over that exact same interval.
-    now = datetime.now(SHANGHAI_TZ).replace(minute=0, second=0, microsecond=0)
-    window_start = now - timedelta(days=days_before)
-    window_end = now + timedelta(days=days_after)
+    window_start, window_end = sync_window(days_before, days_after)
+    if type(page_size) is not int or page_size < 1:
+        raise SyncError("Page size must be a positive integer")
     response = session.get(
         SJTU_CALENDAR_URL,
         params={
@@ -406,7 +423,7 @@ def fetch_source_events(
         event = parse_source_event(raw_event)
         existing = events_by_id.get(event.source_id)
         if existing is not None and existing != event:
-            raise SyncError(f"SJTU returned conflicting rows for source ID {event.source_id!r}")
+            raise SyncError("SJTU returned conflicting rows for the same source identifier")
         events_by_id[event.source_id] = event
 
     # Identical repeats are safe to preview, but may have displaced another event.
@@ -789,8 +806,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--delete-stale requires --apply")
     if args.confirm_delete and not args.delete_stale:
         parser.error("--confirm-delete requires --delete-stale")
-    if args.days_before < 0 or args.days_after < 0 or args.page_size < 1:
-        parser.error("day ranges must be non-negative and page size must be positive")
+    if args.page_size < 1:
+        parser.error("page size must be positive")
+    if not args.logout:
+        try:
+            sync_window(args.days_before, args.days_after)
+        except SyncError as exc:
+            parser.error(str(exc))
     return args
 
 
