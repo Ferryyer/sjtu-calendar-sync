@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta
+from itertools import permutations
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -31,7 +33,8 @@ class FakeCalendar:
     def __init__(self):
         self.payload = None
 
-    def add_event(self, payload):
+    def add_event(self, payload, *, no_overwrite):
+        assert no_overwrite is True
         self.payload = payload
         return object()
 
@@ -410,3 +413,190 @@ def test_blank_destination_cannot_select_an_unnamed_calendar(monkeypatch):
     with pytest.raises(sync.SyncError, match="nonempty"):
         sync.connect_target_calendar("https://example.invalid", "", "", "  ")
     factory.assert_not_called()
+
+
+def copy_at(source, url, *, title=None, uid=None, marked=True):
+    component = component_for(source, marked=marked, title=title)
+    if uid:
+        component.add("uid", uid)
+    resource = FakeResource(component)
+    resource.url = url
+    return resource
+
+
+def test_duplicate_selection_and_confirmation_are_independent_of_search_order():
+    source = event()
+    stale = copy_at(event("stale"), "stale.ics")
+    current = copy_at(source, "z.ics", uid=source.uid)
+    equal = copy_at(source, "b.ics", uid="copy")
+    edited = copy_at(source, "a.ics", title="Changed")
+    tokens = set()
+    for resources in permutations([edited, equal, current, stale]):
+        plan = sync.build_plan([source], resources)
+        assert plan.unchanged == [(current, source)]
+        assert not plan.creates and not plan.updates
+        assert plan.duplicates == [(equal, current), (edited, current)]
+        assert plan.deletes == [equal, edited, stale]
+        tokens.add(
+            sync.deletion_confirmation(
+                plan, "demo", "calendar", "Classes", source.starts_at, source.ends_at
+            )
+        )
+    assert len(tokens) == 1
+
+
+def test_exact_match_precedes_edited_copy_even_if_the_edited_uid_matches():
+    source = event()
+    edited = copy_at(source, "first.ics", title="Old", uid=source.uid)
+    current = copy_at(source, "second.ics")
+    plan = sync.build_plan([source], [edited, current])
+    assert plan.unchanged == [(current, source)]
+    assert plan.deletes == [edited]
+    assert not plan.updates
+
+
+def test_stable_url_breaks_ties_for_changed_copies():
+    source = event()
+    a = copy_at(source, "a.ics", title="Old")
+    b = copy_at(source, "b.ics", title="Old")
+    for pair in ((a, b), (b, a)):
+        plan = sync.build_plan([source], pair)
+        assert plan.updates == [(a, source)]
+        assert plan.deletes == [b]
+
+
+def test_one_resource_returned_more_than_once_cannot_be_kept_and_deleted():
+    source = event()
+    original = copy_at(source, "one.ics")
+    repeated = copy_at(source, "one.ics")
+    for resources in ([original, original], [original, repeated]):
+        plan = sync.build_plan([source], iter(resources))
+        assert plan.unchanged == [(original, source)]
+        assert not plan.deletes
+        stale = sync.build_plan([], iter(resources))
+        assert stale.deletes == [original]
+        assert not stale.duplicates
+
+
+def test_conflicting_versions_or_ownership_at_one_url_stop_the_plan():
+    source = event()
+    original = copy_at(source, "one.ics")
+    for conflict in (
+        copy_at(source, "one.ics", title="Edited"),
+        copy_at(source, "one.ics", marked=False),
+        copy_at(event("other"), "one.ics"),
+    ):
+        for pair in ((original, conflict), (conflict, original)):
+            with pytest.raises(sync.SyncError, match="Conflicting copies"):
+                sync.build_plan([source], pair)
+
+
+def test_duplicate_identity_requires_distinct_urls_for_active_and_stale_copies():
+    source = event()
+    first = FakeResource(component_for(source))
+    second = FakeResource(component_for(source))
+    for events in ([source], []):
+        with pytest.raises(sync.SyncError, match="without resource URLs"):
+            sync.build_plan(events, [first, second])
+    assert sync.build_plan([source], [first, first]).deletes == []
+
+
+def test_invalid_or_repeated_marker_is_not_treated_as_stale():
+    source = event()
+    invalid = copy_at(source, "invalid.ics", marked=False)
+    invalid.component.add(sync.MANAGED_PROPERTY, "ambiguous")
+    duplicate = copy_at(source, "duplicate.ics")
+    duplicate.component.add(sync.MANAGED_PROPERTY, source.managed_id)
+    for item in (invalid, duplicate):
+        with pytest.raises(sync.SyncError, match="management marker"):
+            sync.build_plan([], [item])
+
+
+def test_expected_uid_never_adopts_an_unmarked_or_differently_marked_event():
+    source = event()
+    for target in (
+        copy_at(source, "unmarked.ics", marked=False, uid=source.uid),
+        copy_at(event("other"), "other.ics", uid=source.uid),
+    ):
+        with pytest.raises(sync.SyncError, match="ownership"):
+            sync.build_plan([source], [target])
+
+
+def test_preview_labels_stale_and_duplicate_copies_without_exposing_resource_ids(capsys):
+    source = event()
+    original = copy_at(source, "retained.ics", uid=source.uid)
+    copy = copy_at(source, "copy.ics")
+    stale = copy_at(event("stale"), "stale.ics")
+    plan = sync.build_plan([source], [copy, stale, original])
+    sync.print_plan(plan, source_complete=True)
+    text = capsys.readouterr().out
+    assert "Stale/duplicate managed events: 2" in text
+    assert "Stale: 1" in text and "Duplicate copies: 1" in text
+    assert "- Duplicate: " + sync.deletion_label(copy) in text
+    assert "Keep: " + sync.deletion_label(original) in text
+    assert "- Stale: " + sync.deletion_label(stale) in text
+    assert sync.deletion_label(original) != sync.deletion_label(copy)
+    assert all(value not in text for value in (source.uid, source.source_id, source.managed_id))
+    assert ".ics" not in text
+
+
+def test_repeated_source_rows_cannot_duplicate_plan_operations():
+    source = event()
+    assert sync.build_plan([source, source], []).creates == [source]
+    with pytest.raises(sync.SyncError, match="Conflicting source"):
+        sync.build_plan([source, event(title="Different")], [])
+
+
+@pytest.mark.parametrize("with_editor", [True, False])
+def test_update_only_requests_saving_an_existing_resource(with_editor):
+    source = event()
+    component = component_for(source, title="Old")
+    target = SimpleNamespace(icalendar_component=component, save=Mock())
+    if with_editor:
+        target.edit_icalendar_component = lambda: nullcontext(component)
+    sync.update_event(target, source)
+    target.save.assert_called_once_with(no_create=True)
+    assert str(component.get("summary")) == source.title
+
+
+def grouped_resource(*components):
+    calendar = Calendar()
+    for component in components:
+        calendar.add_component(component)
+    resource = FakeResource(components[0])
+    resource.get_icalendar_instance = lambda: calendar
+    return resource
+
+
+@pytest.mark.parametrize("marked_first", [True, False])
+def test_mixed_calendar_object_cannot_be_managed_as_one_event(marked_first):
+    source = event()
+    components = [component_for(source), component_for(source, marked=False)]
+    if not marked_first:
+        components.reverse()
+    resource = grouped_resource(*components)
+    for events in ([], [source]):
+        with pytest.raises(sync.SyncError, match="series or group"):
+            sync.build_plan(events, [resource])
+
+
+@pytest.mark.parametrize("prop", ["rrule", "rdate", "recurrence-id", "exdate"])
+def test_marked_recurring_event_requires_manual_review(prop):
+    source = event()
+    component = component_for(source)
+    component.add(prop, {"freq": "daily"} if prop == "rrule" else source.starts_at)
+    with pytest.raises(sync.SyncError, match="series or group"):
+        sync.build_plan([], [FakeResource(component)])
+
+
+def test_unmarked_series_is_ignored_and_timezone_is_not_an_extra_event():
+    from icalendar import Timezone
+
+    source = event()
+    personal = grouped_resource(
+        component_for(source, marked=False), component_for(source, marked=False)
+    )
+    target = grouped_resource(component_for(source), Timezone())
+    plan = sync.build_plan([source], [personal, target])
+    assert plan.unchanged == [(target, source)]
+    assert not plan.updates and not plan.deletes

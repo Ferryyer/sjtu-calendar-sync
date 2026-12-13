@@ -91,6 +91,33 @@ the preview shows the following lines and never calls the calendar writer.
   Deletion disabled. Review the source range and page size, then preview again.
 ```
 
+### Reviewing duplicate copies / 核对重复副本
+
+A repeated search hit for the same CalDAV resource counts once. When distinct managed events
+share a source marker, the preview prefers the copy with matching title, location and times.
+The generated UID and then the resource URL break ties. The preview lists the extra copy next
+to the retained copy. Short fingerprints distinguish similar entries without printing their
+UIDs or calendar URLs.
+
+If one address has conflicting data, the ownership marker is malformed, or an unmarked event
+already holds the intended UID, the tool stops before writing. It also stops for a marked
+recurring series or a marked resource containing multiple events. A change would affect the
+entire resource, including any exceptions. Review these cases manually.
+The client requests create-only and update-only writes. Server support varies, so always
+check a fresh preview.
+
+同一地址的相同搜索结果只算一次。不同地址的受管副本会优先保留标题、地点、时间均与来源一致的
+一份。并列时先看同步工具生成的 UID，再按资源地址排序。预览用短摘要区分副本，分别列出
+过期事件、重复副本和对应保留项。发现同一地址内容冲突、标记异常或 UID 归属冲突时会停止。
+带标记的周期日程和含多个事件的资源也需手动核对，避免影响整组日程及例外。
+只有明确核对过的受管项目才可进入删除流程。
+
+Run the in-memory duplicate tests without signing in. 以下测试仅使用内存样例。
+
+```sh
+python -m pytest -q -k "duplicate or ownership or unmarked"
+```
+
 ### Confirming stale events / 核对过期日程
 
 Run a fresh preview. If the source is complete and there are deletion candidates, check

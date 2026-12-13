@@ -68,6 +68,8 @@ class SyncPlan:
     updates: list[tuple[Any, SourceEvent]] = field(default_factory=list)
     unchanged: list[tuple[Any, SourceEvent]] = field(default_factory=list)
     deletes: list[Any] = field(default_factory=list)
+    # Each pair identifies the extra resource and the copy retained for the source event.
+    duplicates: list[tuple[Any, Any]] = field(default_factory=list)
 
 
 def normalize_text(value: Any) -> str:
@@ -441,29 +443,92 @@ def source_matches_resource(source: SourceEvent, resource: Any) -> bool:
     )
 
 
+def resource_url(resource: Any) -> str:
+    return str(getattr(resource, "url", None) or "")
+
+
+def resource_key(resource: Any) -> tuple[str, str]:
+    return resource_url(resource), hashlib.sha256(get_component(resource).to_ical()).hexdigest()
+
+
+def target_marker(resource: Any, expected_uids: Mapping[str, str]) -> str:
+    """A CalDAV write affects the whole resource, including recurrence exceptions."""
+    getter = getattr(resource, "get_icalendar_instance", None)
+    if callable(getter):
+        components = [c for c in getter().subcomponents if c.name != "VTIMEZONE"]
+    else:
+        components = [get_component(resource)]
+
+    marker = ""
+    for component in components:
+        value = component.get(MANAGED_PROPERTY)
+        if value is not None:
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+                raise SyncError("Invalid or repeated management marker. Review the calendar.")
+            recurrence = ("rrule", "rdate", "exdate", "exrule", "recurrence-id")
+            if (
+                len(components) != 1
+                or component.name != "VEVENT"
+                or any(key in component for key in recurrence)
+            ):
+                raise SyncError("Managed event belongs to a series or group. Review it manually.")
+            marker = str(value)
+        expected = expected_uids.get(str(component.get("uid") or ""))
+        if expected and value != expected:
+            raise SyncError("A target UID conflicts with event ownership. Review the calendar.")
+    return marker
+
+
 def build_plan(source_events: Sequence[SourceEvent], existing_resources: Iterable[Any]) -> SyncPlan:
     plan = SyncPlan()
-    managed: dict[str, list[Any]] = {}
-    for resource in existing_resources:
-        marker = component_text(resource, MANAGED_PROPERTY)
-        if marker:
-            managed.setdefault(marker, []).append(resource)
-
-    source_ids = {event.managed_id for event in source_events}
+    sources: dict[str, SourceEvent] = {}
     for event in source_events:
-        matches = managed.get(event.managed_id, [])
+        if sources.setdefault(event.managed_id, event) != event:
+            raise SyncError("Conflicting source events share a management identifier")
+    expected_uids = {event.uid: marker for marker, event in sources.items()}
+    managed: dict[str, list[Any]] = {}
+    seen: dict[str | int, tuple[str, Any]] = {}
+    for resource in existing_resources:
+        marker = target_marker(resource, expected_uids)
+
+        # A repeated search hit is one object, even if the client wrapped it twice.
+        # Never let it appear on both sides of a keep/delete decision.
+        key = resource_url(resource) or id(resource)
+        if key in seen:
+            previous_marker, previous = seen[key]
+            if previous_marker != marker or (
+                marker and resource_key(previous) != resource_key(resource)
+            ):
+                raise SyncError("Conflicting copies of one target resource. Preview again.")
+            continue
+        seen[key] = marker, resource
+        if marker:
+            group = managed.setdefault(marker, [])
+            if group and (not resource_url(group[0]) or not resource_url(resource)):
+                raise SyncError("Cannot distinguish duplicate events without resource URLs")
+            group.append(resource)
+
+    for marker, event in sources.items():
+        matches = managed.get(marker, [])
         if not matches:
             plan.creates.append(event)
             continue
+        if len(matches) > 1:
+            matches.sort(key=lambda r: (
+                not source_matches_resource(event, r),
+                component_text(r, "uid") != event.uid,
+                resource_url(r),
+            ))
         primary, *duplicates = matches
         if source_matches_resource(event, primary):
             plan.unchanged.append((primary, event))
         else:
             plan.updates.append((primary, event))
         plan.deletes.extend(duplicates)
+        plan.duplicates.extend((extra, primary) for extra in duplicates)
 
-    for managed_id, resources in managed.items():
-        if managed_id not in source_ids:
+    for marker, resources in managed.items():
+        if marker not in sources:
             plan.deletes.extend(resources)
     return plan
 
@@ -491,7 +556,7 @@ def create_event(target_calendar: Any, source: SourceEvent) -> Any:
         event_data.add("location", source.location)
     event_data.add(MANAGED_PROPERTY, source.managed_id)
     calendar_data.add_component(event_data)
-    return target_calendar.add_event(calendar_data.to_ical().decode("utf-8"))
+    return target_calendar.add_event(calendar_data.to_ical().decode("utf-8"), no_overwrite=True)
 
 
 def update_event(resource: Any, source: SourceEvent) -> None:
@@ -503,7 +568,7 @@ def update_event(resource: Any, source: SourceEvent) -> None:
             set_component_property(component, "dtend", source.ends_at)
             set_component_property(component, "location", source.location)
             set_component_property(component, MANAGED_PROPERTY, source.managed_id)
-        resource.save()
+        resource.save(no_create=True)
         return
 
     component = resource.icalendar_component
@@ -512,7 +577,7 @@ def update_event(resource: Any, source: SourceEvent) -> None:
     set_component_property(component, "dtend", source.ends_at)
     set_component_property(component, "location", source.location)
     set_component_property(component, MANAGED_PROPERTY, source.managed_id)
-    resource.save()
+    resource.save(no_create=True)
 
 
 def calendar_display_name(calendar: Any) -> str:
@@ -558,10 +623,11 @@ def event_label(source: SourceEvent) -> str:
 
 
 def deletion_label(resource: Any) -> str:
-    return (
-        f"{component_text(resource, 'summary', 'Untitled event')} "
-        f"({normalize_time(component_time(resource, 'dtstart')) or 'unknown time'})"
-    )
+    summary = normalize_text(component_text(resource, "summary", "Untitled event"))
+    start = normalize_time(component_time(resource, "dtstart")) or "unknown time"
+    # Distinguish equal-looking copies without exposing calendar URLs or raw UIDs.
+    fingerprint = hashlib.sha256(json.dumps(resource_key(resource)).encode()).hexdigest()[:10]
+    return f"{summary} ({start}) [{fingerprint}]"
 
 
 def deletion_confirmation(
@@ -583,12 +649,6 @@ def deletion_confirmation(
             event.location,
         )
 
-    def resource_key(resource: Any) -> tuple[str, str]:
-        # Duplicate resources can have the same marker and UID, but distinct URLs.
-        url = str(getattr(resource, "url", None) or "")
-        component = get_component(resource)
-        return url, hashlib.sha256(component.to_ical()).hexdigest()
-
     snapshot = {
         "target": (username, calendar_url, calendar_name),
         "window": (normalize_time(window_start), normalize_time(window_end)),
@@ -608,6 +668,8 @@ def print_plan(plan: SyncPlan, source_complete: bool, confirmation: str | None =
     print(f"  Update:    {len(plan.updates)}")
     print(f"  Unchanged: {len(plan.unchanged)}")
     print(f"  Stale/duplicate managed events: {len(plan.deletes)}")
+    print(f"    Stale: {len(plan.deletes) - len(plan.duplicates)}")
+    print(f"    Duplicate copies: {len(plan.duplicates)}")
     print(f"  Source completeness verified: {'yes' if source_complete else 'no'}")
     if not source_complete:
         print("  Deletion disabled. Review the source range and page size, then preview again.")
@@ -616,8 +678,14 @@ def print_plan(plan: SyncPlan, source_complete: bool, confirmation: str | None =
         print(f"    + {event_label(event)}")
     for _, event in plan.updates:
         print(f"    ~ {event_label(event)}")
+    retained = {id(extra): primary for extra, primary in plan.duplicates}
     for resource in plan.deletes:
-        print(f"    - {deletion_label(resource)}")
+        primary = retained.get(id(resource))
+        if primary is None:
+            print(f"    - Stale: {deletion_label(resource)}")
+        else:
+            print(f"    - Duplicate: {deletion_label(resource)}")
+            print(f"      Keep: {deletion_label(primary)}")
     if source_complete and plan.deletes and confirmation:
         print(f"  Deletion confirmation token: {confirmation}")
 
