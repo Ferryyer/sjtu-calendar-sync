@@ -200,7 +200,5 @@ one-day date needs no rewrite. Conflicting end fields on a managed event stop pl
 
 ## License
 
-This project is source-available under the
-[PolyForm Noncommercial License 1.0.0](LICENSE). Personal study, research, modification,
-and noncommercial distribution are permitted; commercial use is not. Because commercial
-use is restricted, this project is not OSI-approved open-source software.
+This project is released under the [MIT License](LICENSE), including commercial use.
+本项目采用 MIT 许可，可自由使用、修改和分发，包括商业用途。
