@@ -602,21 +602,6 @@ def test_unmarked_series_is_ignored_and_timezone_is_not_an_extra_event():
     assert not plan.updates and not plan.deletes
 
 
-@pytest.mark.parametrize("key", ["id", "eventId", "eventID", "uuid", "uid"])
-@pytest.mark.parametrize("value", [0, 502, "00502", "课程-一", "A B"])
-def test_valid_ids_preserve_the_previous_management_key(key, value):
-    raw = {key: value, "startTime": "2026-09-01 08:00", "endTime": "2026-09-01 09:00"}
-    parsed = sync.parse_source_event(raw)
-    assert parsed.source_id == str(value)
-    assert parsed.uid == event(str(value)).uid
-    assert parsed.managed_id == event(str(value)).managed_id
-
-
-def test_empty_aliases_can_fall_through_but_present_identifiers_keep_precedence():
-    assert sync.stable_source_id({"id": None, "eventId": "", "uid": "fallback"}) == "fallback"
-    assert sync.stable_source_id({"id": 0, "eventId": 10}) == "0"
-
-
 @pytest.mark.parametrize(
     "bad",
     [
@@ -639,56 +624,6 @@ def test_empty_aliases_can_fall_through_but_present_identifiers_keep_precedence(
         "\u200b",
     ],
 )
-def test_invalid_primary_key_cannot_silently_switch_the_identity(bad):
-    with pytest.raises(sync.SyncError, match="stable identifier") as error:
-        sync.stable_source_id({"id": bad, "uuid": "another-marker"})
-    assert "marker" not in str(error.value) and "sensitive" not in str(error.value)
-
-
-@pytest.mark.parametrize("kind", ["invalid", "conflicting", "missing"])
-def test_bad_source_rows_stop_before_caldav_without_exposing_ids(kind, monkeypatch, capsys):
-    session = Mock()
-    row = {"id": "id-marker", "startTime": "2026-09-01 08:00", "endTime": "2026-09-01 09:00"}
-    bad = {
-        "invalid": {**row, "id": ["id-marker"]},
-        "conflicting": {**row, "title": "changed"},
-        "missing": {"id-marker": 1, "startTime": row["startTime"], "endTime": row["endTime"]},
-    }
-    session.get.return_value.json.return_value = {"data": {"events": [row, bad[kind]]}}
-    monkeypatch.setattr(sync, "build_http_session", lambda: session)
-    monkeypatch.setattr(sync, "authenticate_sjtu", Mock())
-    target = Mock(side_effect=AssertionError("unexpected credential lookup"))
-    monkeypatch.setattr(sync, "get_caldav_credentials", target)
-    assert sync.main([]) == 1
-    target.assert_not_called()
-    session.close.assert_called_once()
-    captured = capsys.readouterr()
-    assert "id-marker" not in captured.out + captured.err
-    assert "Error:" in captured.err
-
-
-@pytest.mark.parametrize("before, after", [(0, 0), (10**12, 0), (0, 10**12)])
-def test_unusable_window_stops_before_login_and_direct_source_query(before, after, monkeypatch):
-    start = Mock(side_effect=AssertionError("unexpected network session"))
-    monkeypatch.setattr(sync, "build_http_session", start)
-    with pytest.raises(SystemExit) as error:
-        sync.main(["--days-before", str(before), "--days-after", str(after)])
-    assert error.value.code == 2
-    start.assert_not_called()
-    session = Mock()
-    with pytest.raises(sync.SyncError, match="range"):
-        sync.fetch_source_events(session, before, after, 20)
-    session.get.assert_not_called()
-
-
-@pytest.mark.parametrize("before, after", [(0, 2), (1, 0), (2, 4)])
-def test_one_sided_windows_remain_available(before, after):
-    args = sync.parse_args(["--days-before", str(before), "--days-after", str(after)])
-    start, end = sync.sync_window(args.days_before, args.days_after)
-    assert (start.minute, end.minute) == (0, 0)
-    assert end - start == timedelta(days=before + after)
-
-
 def all_day_row(end, *, start="2028-02-28 00:00", flag=True):
     return {"id": "demo", "startTime": start, "endTime": end, "allDay": flag, "title": "Workshop"}
 

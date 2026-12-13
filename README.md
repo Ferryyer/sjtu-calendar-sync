@@ -168,14 +168,6 @@ with:
 python scripts/sjtu_calendar_sync.py --logout
 ```
 
-### Source identity and time windows · 来源标识与查询区间
-
-The first populated field in `id`, `eventId`, `eventID`, `uuid`, `uid` supplies the identity. Integers (including zero) and printable strings without surrounding whitespace keep their exact spelling. An empty string or null can fall through to the next field. An invalid populated field stops the run before CalDAV access. The tool never trims an ID or substitutes a different ID to repair it.
-
-若同一标识对应不同日程，或标识是布尔值、小数、对象、列表、空白或含控制字符的文本，本轮停止。错误信息不包含原始标识。请核对来源后重新预览，不要手动改写受管标记。
-
-The search starts at the current Shanghai hour minus `--days-before` and ends at that hour plus `--days-after`. Either distance may be zero. At least one must be positive. Empty and out-of-range windows are rejected before login. 查询以当前上海时间的整点为基准，前后天数可单侧为零，两侧同时为零会形成空区间。
-
 ### Reading dates · 如何核对日期
 
 A timed event shows both endpoints in Shanghai time. An all-day preview shows the **last
